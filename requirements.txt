@@ -1,0 +1,19 @@
+# docparse — Python-зависимости
+# Без системных утилит: PyMuPDF (pymupdf) вместо poppler-utils.
+# LibreOffice (soffice) НЕ нужен: office-ветка (DOCX/PPTX) не поддерживается.
+
+fastapi==0.135.3
+uvicorn==0.44.0
+python-dotenv==1.2.2
+tiktoken==0.12.0
+pillow==13.0.0
+beautifulsoup4==4.15.0
+openpyxl==3.1.5
+chardet==7.7.0
+pydantic>=2.0
+lxml>=4.9.0
+xxhash>=3.0.0
+xlrd>=2.0.0
+pymupdf==1.26.3
+
+# excel-parser: локальный wheel (excel_parser-0.2.1-py3-none-any.whl), не с PyPI

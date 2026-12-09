@@ -1,0 +1,37 @@
+services:
+  docparse:
+    image: ai-nestle.cr.cloud.ru/docparse:latest
+    # PORT: берётся из .env на хосте (дефолт 8100, если не задан).
+    # Синхронизация: .env (PORT=8010) -> docker-compose (ports + environment)
+    # -> контейнер (uvicorn + healthcheck через $PORT).
+    ports:
+      - "0.0.0.0:${PORT:-8100}:${PORT:-8100}"
+    volumes:
+      # POSTPROCESS_DIR (модель Nemotron-3.5-Parse, volume-mount с хоста)
+      # Путь на ХОСТЕ того сервера — поправить под фактический
+      - /data/models+data/Nemotron-3.5-Parse:/model:ro
+      # Логи
+      - /var/log/nemotron-parse:/var/log/nemotron-parse
+      # .env (конфигурация)
+      - ./.env:/app/.env:ro
+      # SSL-сертификаты (внутренний CA Nestle) — /certs/root-ca.cer
+      # Путь на ХОСТЕ того сервера — поправить под фактический
+      - /home/ai_platform_runner/certs:/certs:ro
+    environment:
+      # PORT: пробрасываем в контейнер, чтобы uvicorn и healthcheck
+      # читали один и тот же порт. Дефолт 8100 (если в .env не задан).
+      - PORT=${PORT:-8100}
+      # Nemotron: через LiteLLM-прокси (VLLM_BASE_URL/VLLM_API_KEY/VLLM_MODEL из .env)
+      # Если нужно прямо в vLLM — поправить VLLM_BASE_URL=http://host.docker.internal:8000
+      # в .env и убрать extra_hosts.
+      - POSTPROCESS_DIR=/model
+    extra_hosts:
+      # Нужен только если VLLM_BASE_URL=http://host.docker.internal:8000 (прямой vLLM).
+      # Для LiteLLM-прокси (https://litellm.ai.nestle.ru) не нужен, но не мешает.
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
