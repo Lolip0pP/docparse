@@ -104,9 +104,19 @@ async def process(
     raw = await request.body()
     route = route_by_extension(x_filename)
     loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(
-        config.doc_pool, run_document_pipeline, raw, ct, route, x_filename
-    )
+    try:
+        result = await loop.run_in_executor(
+            config.doc_pool, run_document_pipeline, raw, ct, route, x_filename
+        )
+    except Exception as e:
+        # Непредвиденное исключение конвейера (вне обработанных веток):
+        # отдаем 500 с detail вместо "голого" Internal Server Error, чтобы
+        # OpenWebUI/логи показывали причину, а не пустой 500.
+        log.exception("PIPELINE EXCEPTION  file=%s", x_filename or "?")
+        return JSONResponse(
+            {"detail": f"pipeline exception: {type(e).__name__}: {e}"},
+            status_code=500,
+        )
     status = result["status"]
     hint = result.get("hint")
     chunks = result["chunks"]

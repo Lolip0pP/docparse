@@ -73,6 +73,17 @@ def _compression_fallback_worker(png_bytes: bytes, page_idx: int, total: int) ->
     if fb is None:
         return _make_result(page_idx, total, error="compression_fallback_fail",
                             t_enc=t_enc, t_fallback=t_fb)
+    # Успех: Qwen ответил. ВАЖНО: return обязателен — без него воркер возвращает
+    # None, и _run_compression_fallback падает с AttributeError на r.get("error"),
+    # роняя весь /process в 500 (багфикс 2026-12-17: ROTEX 2_ROTEX Error 500).
+    content, usage = fb
+    return _make_result(
+        page_idx, total,
+        content=content,
+        t_enc=t_enc, t_fallback=t_fb,
+        prompt_tokens=usage.get("prompt_tokens", 0),
+        completion_tokens=usage.get("completion_tokens", 0),
+    )
 
 
 def _run_compression_fallback(
@@ -125,6 +136,11 @@ def _run_compression_fallback(
                     idx, n_pages,
                     error=f"compression_fallback_exc: {type(e).__name__}: {e}",
                 )
+            if r is None:
+                # Defense-in-depth: воркер вернул None (баг воркера) — не ронять
+                # весь /process в 500, а отдать честную ошибку страницы
+                # (pipeline превратит её в [NEEDS REPARSE]).
+                r = _make_result(idx, n_pages, error="compression_fallback_worker_none")
             results[idx] = r
             if r.get("error"):
                 log.warning(
