@@ -124,14 +124,29 @@ if __name__ == "__main__":
 
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "8100"))
+    # --- HTTPS (TLS прямо в uvicorn, аналог vLLM --ssl-certfile/--ssl-keyfile) ---
+    # SSL_CERTFILE/SSL_KEYFILE: серверный сертификат + приватный ключ (PEM).
+    # ВАЖНО: не путать с SSL_CERT_FILE (без второго E) — это CA-бандл для
+    # ИСХОДЯЩИХ TLS-вызовов (vLLM/Qwen), задаётся в Dockerfile.
+    # Если SSL_CERTFILE/SSL_KEYFILE не заданы — слушаем обычный HTTP.
+    ssl_certfile = os.environ.get("SSL_CERTFILE") or None
+    ssl_keyfile = os.environ.get("SSL_KEYFILE") or None
+    if ssl_certfile and not ssl_keyfile:
+        log.warning("SSL_CERTFILE задан, но SSL_KEYFILE нет — HTTPS не включится")
+        ssl_certfile = None
+    if ssl_keyfile and not ssl_certfile:
+        log.warning("SSL_KEYFILE задан, но SSL_CERTFILE нет — HTTPS не включится")
+        ssl_keyfile = None
+    scheme = "https" if (ssl_certfile and ssl_keyfile) else "http"
     log.info(
-        "START  host=%s  port=%d  vllm=%s  doc_workers=%d  workers=%d  render_workers=%d  "
+        "START  host=%s  port=%d  scheme=%s  vllm=%s  doc_workers=%d  workers=%d  render_workers=%d  "
         "dpi=%d  max_pages=%d  clean=%s  global_limit=%d  postprocess=%s(%s)  "
         "fallback=%s  slow_page_hint=%.0fs  "
         "compression_fallback=%s(threshold=%.1f,workers=%d)  normal=%s/%s  suspect=%s  strong=%s  comp_log=%s  "
         "csv(max=%dMB,rows=%d,tok=%d)  excel(max=%dMB)",
         host,
         port,
+        scheme,
         config.VLLM_BASE_URL,
         config.DOC_WORKERS,
         config.MAX_WORKERS,
@@ -157,4 +172,11 @@ if __name__ == "__main__":
         config.CSV_MAX_CHUNK_TOKENS,
         config.EXCEL_MAX_FILE_MB,
     )
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level="info",
+        ssl_certfile=ssl_certfile,
+        ssl_keyfile=ssl_keyfile,
+    )

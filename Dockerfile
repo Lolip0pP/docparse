@@ -35,7 +35,7 @@ RUN pip install --no-cache-dir --proxy http://swp.nestlesoft.net:10020 \
 
 # Код docparse (пакет docparse/ + entrypoint + соседние модули)
 WORKDIR /app
-COPY openwebui_docparse.py compression_check.py csv_parser.py ./
+COPY openwebui_docparse.py compression_check.py csv_parser.py healthcheck.py ./
 COPY docparse/ ./docparse/
 
 # POSTPROCESS_DIR (volume-mount при run, путь внутри контейнера)
@@ -49,8 +49,8 @@ ENV SSL_CERT_FILE=/certs/root-ca.cer
 # (который в свою очередь берёт ${PORT} из .env на хосте).
 ENV PORT=8100
 
-# Healthcheck: python urllib (без curl). Читаем $PORT — работает при любом порту.
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-    CMD python -c "import os,urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8100')+'/health',timeout=4).status==200 else 1)"
+# Healthcheck: отдельный скрипт healthcheck.py (python urllib, без curl).
+# Сам определяет схему: HTTPS, если в контейнере есть SSL_CERTFILE, иначе HTTP.
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD ["python", "healthcheck.py"]
 
 CMD ["python", "openwebui_docparse.py"]

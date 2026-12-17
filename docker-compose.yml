@@ -21,6 +21,10 @@ services:
       # PORT: пробрасываем в контейнер, чтобы uvicorn и healthcheck
       # читали один и тот же порт. Дефолт 8100 (если в .env не задан).
       - PORT=${PORT:-8100}
+      # HTTPS (TLS прямо в uvicorn): если в .env заданы SSL_CERTFILE/SSL_KEYFILE —
+      # uvicorn слушает HTTPS; пустые значения = обычный HTTP.
+      - SSL_CERTFILE=${SSL_CERTFILE:-}
+      - SSL_KEYFILE=${SSL_KEYFILE:-}
       # Nemotron: через LiteLLM-прокси (VLLM_BASE_URL/VLLM_API_KEY/VLLM_MODEL из .env)
       # Если нужно прямо в vLLM — поправить VLLM_BASE_URL=http://host.docker.internal:8000
       # в .env и убрать extra_hosts.
