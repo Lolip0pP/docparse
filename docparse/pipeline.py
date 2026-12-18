@@ -4,7 +4,7 @@
   vllm_work            — одна страница → vLLM (Qwen fallback при finish_reason=length)
   process_page         — обёртка для одиночной страницы (image-ветка)
   stream_vllm          — конвейер MAX_WORKERS worker'ов (рендер и vLLM пересекаются)
-  run_pdf_pipeline     — probe страниц → truncate → рендер → vLLM → постпроцессинг
+  run_pdf_pipeline     — лимит размера → probe страниц → рендер → vLLM → постпроцессинг (превышение лимитов — 413, truncate убран)
                          → compression fallback → chunks
   run_image_pipeline   — одна страница (image) + общий finalize
   _finalize_pages      — общий PHASE 1/2/3: postprocess, compression check,
@@ -18,6 +18,7 @@ import threading
 import time
 
 from . import config
+from . import limits as limits_mod
 from .compression import _run_compression_fallback
 from .logging_setup import compression_log, log
 from .postprocess import clean_markdown, postprocess_page
@@ -223,10 +224,12 @@ def stream_vllm(
     return results
 
 
-def run_pdf_pipeline(pdf_bytes: bytes, source_name: str) -> dict:
+def run_pdf_pipeline(pdf_bytes: bytes, source_name: str, elevated: bool = False) -> dict:
     """PDF-конвейер (прямая PDF-ветка).
 
-    1. fitz: число страниц (до старта конвейера, для TRUNCATE)
+    0. Лимит размера файла (до probe/рендера — превышение -> 413, сервер не грузится)
+    1. fitz: число страниц (до старта конвейера); превышение лимита -> 413
+       (truncate убран: файл либо грузится целиком, либо ошибка)
     2. Конвейер: producer (рендер, в отдельном потоке) + consumers (vLLM)
     3. Общие логи PAGE / HINTS / DONE + PHASE 1/2/3 (postprocess, compression)
 
@@ -238,21 +241,48 @@ def run_pdf_pipeline(pdf_bytes: bytes, source_name: str) -> dict:
     n_total_pages = 0
     t_start = time.time()
 
-    # 1. fitz: число страниц (до старта конвейера, для TRUNCATE)
+    lim = limits_mod.get_limits("pdf", elevated)
+
+    # 0. Лимит размера файла (elevated-флаг повышает лимит, limits.py).
+    size_mb = len(pdf_bytes) / (1024 * 1024)
+    if size_mb > lim["max_file_mb"]:
+        msg = (
+            f"file too large: {size_mb:.1f}MB > limit {lim['max_file_mb']}MB "
+            f"(env PDF_MAX_FILE_MB" + ("; elevated" if elevated else "") + ")"
+        )
+        log.error("PDF LIMIT  file=%s  %s", filename, msg)
+        return {
+            "status": 413,
+            "chunks": [{
+                "page_content": f"[PDF PARSE ERROR] {msg}",
+                "metadata": {"source": filename, "page": 0, "error": True,
+                             "limit": "PDF_MAX_FILE_MB"},
+            }],
+            "hint": None,
+        }
+
+    # 1. fitz: число страниц (до старта конвейера). Превышение -> 413, не truncate.
     try:
         n_total = _pdf_page_count(pdf_bytes)
     except Exception as e:
         log.error("PDF PROBE FAIL: %r", e)
         return {"status": 500, "chunks": None, "hint": f"pdf probe failed: {e}"}
-    if n_total > config.MAX_PAGES:
-        log.warning("TRUNCATE %d -> %d", n_total, config.MAX_PAGES)
-        truncated = True
-        n_total_pages = n_total
-        hints.append(
-            f"TRUNCATED: document has {n_total} pages, processed only first {config.MAX_PAGES} "
-            f"(raise MAX_PAGES in .env to parse more)"
+    if n_total > lim["max_pages"]:
+        msg = (
+            f"document too large: {n_total} pages > limit {lim['max_pages']} pages "
+            f"(env MAX_PAGES" + ("; elevated" if elevated else "") + ")"
         )
-    n_pages = min(n_total, config.MAX_PAGES)
+        log.error("PDF LIMIT  file=%s  %s", filename, msg)
+        return {
+            "status": 413,
+            "chunks": [{
+                "page_content": f"[PDF PARSE ERROR] {msg}",
+                "metadata": {"source": filename, "page": 0, "error": True,
+                             "limit": "MAX_PAGES"},
+            }],
+            "hint": None,
+        }
+    n_pages = n_total
 
     # 2. Конвейер: producer (рендер, в отдельном потоке) + consumers (vLLM)
     q: "queue.Queue" = queue.Queue()
@@ -266,8 +296,6 @@ def run_pdf_pipeline(pdf_bytes: bytes, source_name: str) -> dict:
     def _producer():
         try:
             for idx, png in render_pdf_streaming(pdf_bytes):
-                if idx > config.MAX_PAGES:
-                    continue
                 q.put((idx, png))
         except Exception as e:
             log.error("RENDER FAIL in producer: %r", e)
@@ -318,12 +346,32 @@ def run_pdf_pipeline(pdf_bytes: bytes, source_name: str) -> dict:
     return {"status": 200, "chunks": chunks, "hint": None}
 
 
-def run_image_pipeline(raw: bytes, filename: str) -> dict:
+def run_image_pipeline(raw: bytes, filename: str, elevated: bool = False) -> dict:
     """Image-ветка: одна страница (png/jpeg/webp) через vLLM, без fallback.
+
+    Лимит размера файла (IMAGE_MAX_FILE_MB; elevated повышает) -> 413 при
+    превышении, до вызова vLLM.
 
     Возвращает {"status": 200, "chunks": list, "hint": None}.
     """
     t_start = time.time()
+    lim = limits_mod.get_limits("image", elevated)
+    size_mb = len(raw) / (1024 * 1024)
+    if size_mb > lim["max_file_mb"]:
+        msg = (
+            f"file too large: {size_mb:.1f}MB > limit {lim['max_file_mb']}MB "
+            f"(env IMAGE_MAX_FILE_MB" + ("; elevated" if elevated else "") + ")"
+        )
+        log.error("IMAGE LIMIT  file=%s  %s", filename, msg)
+        return {
+            "status": 413,
+            "chunks": [{
+                "page_content": f"[IMAGE PARSE ERROR] {msg}",
+                "metadata": {"source": filename, "page": 0, "error": True,
+                             "limit": "IMAGE_MAX_FILE_MB"},
+            }],
+            "hint": None,
+        }
     pngs = [raw]
     png_cache = {1: raw}
     t_render = 0.0

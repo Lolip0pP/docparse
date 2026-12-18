@@ -12,6 +12,7 @@ from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
 from docparse import config
+from docparse import limits as limits_mod
 from docparse.branches import run_document_pipeline
 from docparse.logging_setup import log
 from docparse.routing import route_by_extension
@@ -82,9 +83,78 @@ async def health():
                 "max_chunk_tokens": config.CSV_MAX_CHUNK_TOKENS,
                 "log_file": config.EXCEL_LOG_FILE,
             },
+            "limits": _limits_health(),
         },
         status_code=200 if ok else 503,
     )
+
+
+# --- Elevated-флаг (повышенные лимиты, docparse/limits.py) ---
+_ELEVATED_HEADER = "x-docparse-elevated"
+_ELEVATED_TOKEN_HEADER = "x-docparse-token"
+_ROUTES = ("pdf", "image", "txt", "office", "excel", "csv")
+
+
+def _limits_health() -> dict:
+    """Секция limits для /health: обычные и elevated-значения по маршрутам."""
+    return {
+        "elevated_header": "X-Docparse-Elevated: 1"
+        + (" (+ X-Docparse-Token)" if limits_mod.ELEVATED_TOKEN else ""),
+        "normal": {r: limits_mod.get_limits(r) for r in _ROUTES},
+        "elevated": {r: limits_mod.get_limits(r, elevated=True) for r in _ROUTES},
+    }
+
+
+def _resolve_elevated(request: Request):
+    """X-Docparse-Elevated: 1 -> (True, None); иначе (False, None).
+
+    Если задан env ELEVATED_TOKEN — требуется X-Docparse-Token с тем же
+    значением, иначе (False, JSONResponse 403).
+    """
+    val = (request.headers.get(_ELEVATED_HEADER) or "").strip().lower()
+    if val not in ("1", "true", "yes"):
+        return False, None
+    if limits_mod.ELEVATED_TOKEN:
+        token = (request.headers.get(_ELEVATED_TOKEN_HEADER) or "").strip()
+        if token != limits_mod.ELEVATED_TOKEN:
+            return False, JSONResponse(
+                {
+                    "detail": (
+                        "X-Docparse-Elevated requires a valid X-Docparse-Token "
+                        "header (env ELEVATED_TOKEN)"
+                    )
+                },
+                status_code=403,
+            )
+    return True, None
+
+
+def _pre_body_limit(route: str, elevated: bool, request: Request):
+    """Pre-body reject: для нетабличных маршрутов отклоняем файл по
+    Content-Length ДО чтения тела — большой файл вообще не качается в сервис.
+
+    Возвращает JSONResponse(413) или None. Если Content-Length отсутствует
+    (chunked) — None, фактическую проверку сделает ветка по len(raw).
+    """
+    if route not in limits_mod.NON_TABLE_ROUTES:
+        return None
+    lim = limits_mod.get_limits(route, elevated)
+    max_mb = lim.get("max_file_mb")
+    if not max_mb:
+        return None
+    try:
+        cl = int(request.headers.get("content-length") or "")
+    except ValueError:
+        return None
+    if cl > max_mb * 1024 * 1024:
+        msg = (
+            f"file too large: Content-Length {cl / (1024 * 1024):.1f}MB > limit "
+            f"{max_mb}MB (route '{route}'"
+            + ("; elevated" if elevated else "") + ")"
+        )
+        log.info("PRE-BODY LIMIT  route=%s  %s", route, msg)
+        return JSONResponse({"detail": msg}, status_code=413)
+    return None
 
 
 @app.api_route("/process", methods=["PUT", "POST"])
@@ -101,12 +171,19 @@ async def process(
     шлёт POST — через заголовки метод не переопределить, поэтому принимаем оба).
     """
     ct = request.headers.get("content-type", "")
-    raw = await request.body()
+    elevated, err = _resolve_elevated(request)
+    if err is not None:
+        return err
     route = route_by_extension(x_filename)
+    # Нетабличные форматы: отклоняем слишком большие файлы ДО чтения тела.
+    early = _pre_body_limit(route, elevated, request)
+    if early is not None:
+        return early
+    raw = await request.body()
     loop = asyncio.get_running_loop()
     try:
         result = await loop.run_in_executor(
-            config.doc_pool, run_document_pipeline, raw, ct, route, x_filename
+            config.doc_pool, run_document_pipeline, raw, ct, route, x_filename, elevated
         )
     except Exception as e:
         # Непредвиденное исключение конвейера (вне обработанных веток):

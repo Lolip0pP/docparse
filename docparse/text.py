@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 
 from . import config
+from . import limits as limits_mod
 from .logging_setup import log as _log  # переиспользуем основной docparse-лог
 
 
@@ -64,7 +65,7 @@ def _detect_decode(raw: bytes) -> tuple:
         return raw.decode("latin-1"), "latin-1"
 
 
-def process_text(raw: bytes, filename: str) -> dict:
+def process_text(raw: bytes, filename: str, elevated: bool = False) -> dict:
     """TXT-ветка: decode bytes -> page_content (один чанк).
 
     Возвращает {"status": int, "chunks": list|None, "hint": str|None}.
@@ -72,12 +73,17 @@ def process_text(raw: bytes, filename: str) -> dict:
     """
     t_start = time.time()
     size_mb = len(raw) / (1024 * 1024)
-    _log.info("TXT REQ  file=%s  bytes=%d  size=%.2fMB", filename, len(raw), size_mb)
+    _log.info(
+        "TXT REQ  file=%s  bytes=%d  size=%.2fMB  elevated=%s",
+        filename, len(raw), size_mb, elevated,
+    )
 
-    if size_mb > config.TXT_MAX_FILE_MB:
+    lim = limits_mod.get_limits("txt", elevated)
+    max_file_mb = lim["max_file_mb"]
+    if size_mb > max_file_mb:
         msg = (
-            f"file too large: {size_mb:.1f}MB > limit {config.TXT_MAX_FILE_MB}MB "
-            f"(env TXT_MAX_FILE_MB)"
+            f"file too large: {size_mb:.1f}MB > limit {max_file_mb}MB "
+            f"(env TXT_MAX_FILE_MB" + ("; elevated" if elevated else "") + ")"
         )
         _log.error("TXT LIMIT  file=%s  %s", filename, msg)
         return {

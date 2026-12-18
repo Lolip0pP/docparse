@@ -24,6 +24,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from xml.etree import ElementTree as ET
 
+from . import limits as limits_mod
 from .logging_setup import log
 from .tokens import _token_count
 
@@ -41,8 +42,15 @@ R = f"{{{R_NS}}}"
 WP = f"{{{WP_NS}}}"
 
 # --- Limits ---
+# Рабочие лимиты (max_file_mb/max_chars/max_slides) приходят параметрами из
+# process_office и разрешаются в docparse/limits.py (обычные / elevated).
+# Константы ниже — дефолты обычного режима (обратная совместимость).
 OFFICE_MAX_FILE_MB = int(os.environ.get("OFFICE_MAX_FILE_MB", "50"))
 OFFICE_MAX_CHARS = int(os.environ.get("OFFICE_MAX_CHARS", "2000000"))
+
+
+class OfficeLimitError(Exception):
+    """Превышение лимита DOCX/PPTX (chars/slides) — 413 вместо truncate."""
 OCR_IMAGES = os.environ.get("OCR_IMAGES", "1") == "1"
 OCR_WORKERS = int(os.environ.get("OCR_WORKERS", "2"))
 OCR_MAX_IMAGES = int(os.environ.get("OCR_MAX_IMAGES", "2500"))
@@ -322,11 +330,14 @@ def _para_to_md(p: ET.Element) -> str:
     return text.strip()
 
 
-def parse_docx(raw: bytes) -> tuple[str, dict[int, list[str]]]:
+def parse_docx(raw: bytes, max_chars: int | None = None) -> tuple[str, dict[int, list[str]]]:
     """DOCX bytes -> (markdown, {para_index: [media_path, ...]}).
 
     Returns markdown with placeholders {{IMG:<media_path>}} and a mapping
     of para_index -> list of image paths (for OCR insertion).
+
+    max_chars: лимит символов документа; превышение -> OfficeLimitError
+    (truncate убран; None = без проверки — для прямых вызовов в тестах).
     """
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         try:
@@ -363,9 +374,12 @@ def parse_docx(raw: bytes) -> tuple[str, dict[int, list[str]]]:
                 parts.append(md)
 
     result = "\n\n".join(parts)
-    if len(result) > OFFICE_MAX_CHARS:
-        log.warning("DOCX TRUNCATED  chars=%d  limit=%d", len(result), OFFICE_MAX_CHARS)
-        result = result[:OFFICE_MAX_CHARS] + "\n\n[... document truncated ...]"
+    if max_chars is not None and len(result) > max_chars:
+        log.error("DOCX LIMIT  chars=%d  limit=%d", len(result), max_chars)
+        raise OfficeLimitError(
+            f"document too large: {len(result)} chars > limit {max_chars} chars "
+            f"(env OFFICE_MAX_CHARS)"
+        )
     return result, img_map
 
 
@@ -383,8 +397,15 @@ def _slide_texts(slide_xml: bytes) -> list[str]:
     return blocks
 
 
-def parse_pptx(raw: bytes) -> str:
-    """PPTX bytes -> markdown (каждый слайд = ## Slide N)."""
+def parse_pptx(
+    raw: bytes, max_slides: int | None = None, max_chars: int | None = None
+) -> str:
+    """PPTX bytes -> markdown (каждый слайд = ## Slide N).
+
+    max_slides/max_chars: лимиты; превышение -> OfficeLimitError (truncate
+    убран; None = без проверки). Слайды проверяются по списку slideN.xml
+    ДО разбора контента — лишняя работа не выполняется.
+    """
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         slide_names = sorted(
             (n for n in z.namelist()
@@ -393,6 +414,12 @@ def parse_pptx(raw: bytes) -> str:
         )
         if not slide_names:
             raise ValueError("Not a valid PPTX: no slides found")
+        if max_slides is not None and len(slide_names) > max_slides:
+            log.error("PPTX LIMIT  slides=%d  limit=%d", len(slide_names), max_slides)
+            raise OfficeLimitError(
+                f"document too large: {len(slide_names)} slides > limit {max_slides} "
+                f"slides (env OFFICE_MAX_SLIDES)"
+            )
         parts: list[str] = []
         for i, name in enumerate(slide_names, 1):
             try:
@@ -403,9 +430,12 @@ def parse_pptx(raw: bytes) -> str:
             if blocks:
                 parts.append(f"## Slide {i}\n" + "\n".join(blocks))
     result = "\n\n".join(parts)
-    if len(result) > OFFICE_MAX_CHARS:
-        log.warning("PPTX TRUNCATED  chars=%d  limit=%d", len(result), OFFICE_MAX_CHARS)
-        result = result[:OFFICE_MAX_CHARS] + "\n\n[... document truncated ...]"
+    if max_chars is not None and len(result) > max_chars:
+        log.error("PPTX LIMIT  chars=%d  limit=%d", len(result), max_chars)
+        raise OfficeLimitError(
+            f"document too large: {len(result)} chars > limit {max_chars} chars "
+            f"(env OFFICE_MAX_CHARS)"
+        )
     return result
 
 
@@ -574,19 +604,30 @@ _LEGACY_MSG = (
 
 # ===================== Entry point =====================
 
-def process_office(raw: bytes, filename: str) -> dict:
+def process_office(raw: bytes, filename: str, elevated: bool = False) -> dict:
     """Office-ветка: DOCX/PPTX -> markdown + OCR картинок. DOC/PPT -> 415.
+
+    Превышение любого лимита (размер файла / слайды PPTX / символы) -> 413
+    (truncate убран). Лимиты — docparse/limits.py (обычные / elevated).
 
     Возвращает {"status": int, "chunks": list|None, "hint": str|None}.
     """
     t_start = time.time()
     ext = os.path.splitext(filename or "")[1].lower()
     size_mb = len(raw) / (1024 * 1024)
-    log.info("OFFICE REQ  file=%s  ext=%s  size=%.2fMB  ocr=%s", filename, ext, size_mb, OCR_IMAGES)
+    log.info(
+        "OFFICE REQ  file=%s  ext=%s  size=%.2fMB  ocr=%s  elevated=%s",
+        filename, ext, size_mb, OCR_IMAGES, elevated,
+    )
 
-    if size_mb > OFFICE_MAX_FILE_MB:
-        msg = (f"file too large: {size_mb:.1f}MB > limit {OFFICE_MAX_FILE_MB}MB "
-               f"(env OFFICE_MAX_FILE_MB)")
+    lim = limits_mod.get_limits("office", elevated)
+    max_file_mb = lim["max_file_mb"]
+    max_chars = lim["max_chars"]
+    max_slides = lim["max_slides"]
+
+    if size_mb > max_file_mb:
+        msg = (f"file too large: {size_mb:.1f}MB > limit {max_file_mb}MB "
+               f"(env OFFICE_MAX_FILE_MB" + ("; elevated" if elevated else "") + ")")
         log.error("OFFICE LIMIT  file=%s  %s", filename, msg)
         return {
             "status": 413,
@@ -612,16 +653,24 @@ def process_office(raw: bytes, filename: str) -> dict:
             # Parse text + get rels for image resolution
             with zipfile.ZipFile(io.BytesIO(raw)) as z:
                 rels = _rels_map(z, "word/_rels/document.xml.rels")
-            md, _ = parse_docx(raw)
+            md, _ = parse_docx(raw, max_chars=max_chars)
             # OCR: replace {{IMG:rId}} placeholders
             md = _ocr_docx(raw, md, rels)
         elif ext == ".pptx":
-            md = parse_pptx(raw)
+            md = parse_pptx(raw, max_slides=max_slides, max_chars=max_chars)
             # OCR: insert image blocks after slides
             md = _ocr_pptx(raw, md)
         else:
             msg = f"Unsupported office format: '{ext}'"
             return {"status": 415, "chunks": None, "hint": msg}
+    except OfficeLimitError as e:
+        log.error("OFFICE LIMIT  file=%s  %s", filename, e)
+        return {
+            "status": 413,
+            "chunks": [{"page_content": f"[OFFICE PARSE ERROR] {e}",
+                         "metadata": {"source": filename, "page": 0, "error": True}}],
+            "hint": None,
+        }
     except zipfile.BadZipFile:
         msg = f"Invalid {ext[1:].upper()} file (not a ZIP archive)"
         log.error("OFFICE BADZIP  file=%s  %s", filename, msg)

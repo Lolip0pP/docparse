@@ -63,7 +63,10 @@ VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL", "http://127.0.0.1:8000")
 VLLM_API_KEY = os.environ.get("VLLM_API_KEY", "EMPTY")
 VLLM_MODEL = os.environ.get("VLLM_MODEL", "nemotron-parse")
 PDF_DPI = _int("PDF_DPI", "200")
-MAX_PAGES = _int("MAX_PAGES", "50")
+# MAX_PAGES: обычный лимит страниц PDF. Превышение -> 413-ошибка
+# (truncate по страницам убран: файл либо грузится целиком, либо ошибка;
+# разрешение обычный/elevated — docparse/limits.py).
+MAX_PAGES = _int("MAX_PAGES", "250")
 MAX_WORKERS = _int("MAX_WORKERS", "4")
 # Глобальный лимит параллельных vLLM-запросов на ВЕСЬ процесс (все документы
 # вместе). Так как каждый документ исполняется в своём потоке из doc_pool

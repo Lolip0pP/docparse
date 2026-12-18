@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 
 from . import config
+from . import limits as limits_mod
 from .logging_setup import excel_log, log
 from .pipeline import run_image_pipeline, run_pdf_pipeline
 from .routing import CSV_MIME, TXT_MIME, is_image
@@ -35,7 +36,7 @@ def _error_chunk(kind: str, filename: str, msg: str,
     return [{"page_content": f"[{kind.upper()} PARSE ERROR] {msg}", "metadata": meta}]
 
 
-def process_excel(raw: bytes, filename: str) -> dict:
+def process_excel(raw: bytes, filename: str, elevated: bool = False) -> dict:
     """Excel-ветка: слоты (BoundedSemaphore) + CPU-семафор + parse_workbook + tiktoken.
 
     Возвращает {"status": int, "chunks": list, "hint": None}. status:
@@ -45,13 +46,20 @@ def process_excel(raw: bytes, filename: str) -> dict:
     """
     t_start = time.time()
     size_mb = len(raw) / (1024 * 1024)
-    excel_log.info("EXCEL REQ  file=%s  size=%.2fMB", filename, size_mb)
+    excel_log.info(
+        "EXCEL REQ  file=%s  size=%.2fMB  elevated=%s", filename, size_mb, elevated
+    )
+
+    # 0. Лимиты маршрута (обычные или elevated — docparse/limits.py).
+    lim = limits_mod.get_limits("excel", elevated)
+    max_file_mb = lim["max_file_mb"]
+    max_total_tokens = lim["max_total_tokens"]
 
     # 1. Лимит размера (до слотов, чтобы не занимать слот зря)
-    if size_mb > config.EXCEL_MAX_FILE_MB:
+    if size_mb > max_file_mb:
         msg = (
-            f"file too large: {size_mb:.1f}MB > limit {config.EXCEL_MAX_FILE_MB}MB "
-            f"(env EXCEL_MAX_FILE_MB)"
+            f"file too large: {size_mb:.1f}MB > limit {max_file_mb}MB "
+            f"(env EXCEL_MAX_FILE_MB" + ("; elevated" if elevated else "") + ")"
         )
         excel_log.error("EXCEL LIMIT  file=%s  %s", filename, msg)
         return {"status": 413,
@@ -84,7 +92,7 @@ def process_excel(raw: bytes, filename: str) -> dict:
             result = parse_workbook(
                 content=raw,
                 filename=filename,
-                max_cells_per_sheet=config.EXCEL_MAX_CELLS_PER_SHEET,
+                max_cells_per_sheet=lim["max_cells_per_sheet"],
                 max_chunk_tokens=config.EXCEL_MAX_CHUNK_TOKENS,
                 compact=True,  # компактный рендер: без boilerplate, −35% токенов
             )
@@ -117,14 +125,14 @@ def process_excel(raw: bytes, filename: str) -> dict:
                 tok = max(len(ch.render_text) // 4, 1)
 
             # Обрезка по суммарному бюджету: если текущий чанк не помещается
-            # в EXCEL_MAX_TOTAL_TOKENS — останавливаемся, помечаем последний
-            # переданный чанк как truncated. Аналог PDF MAX_PAGES=250.
-            if total_tokens + tok > config.EXCEL_MAX_TOTAL_TOKENS and out:
+            # в max_total_tokens — останавливаемся, помечаем последний
+            # переданный чанк как truncated. Аналог PDF MAX_PAGES.
+            if total_tokens + tok > max_total_tokens and out:
                 truncated = True
                 last_meta = out[-1]["metadata"]
                 last_meta["truncated"] = True
                 last_meta["truncation_reason"] = "token_limit"
-                last_meta["truncation_limit"] = config.EXCEL_MAX_TOTAL_TOKENS
+                last_meta["truncation_limit"] = max_total_tokens
                 last_meta["chunks_total"] = total_chunks
                 last_meta["chunks_sent"] = len(out)
                 break
@@ -152,8 +160,8 @@ def process_excel(raw: bytes, filename: str) -> dict:
         if truncated:
             excel_log.warning(
                 "EXCEL TRUNCATED  file=%s  budget=%d  sent=%d/%d chunks  "
-                "tokens_used=%d  (env EXCEL_MAX_TOTAL_TOKENS)",
-                filename, config.EXCEL_MAX_TOTAL_TOKENS,
+                "tokens_used=%d  (env EXCEL_MAX_TOTAL_TOKENS%s)",
+                filename, max_total_tokens, "; elevated" if elevated else "",
                 len(out), total_chunks, total_tokens,
             )
 
@@ -179,7 +187,7 @@ def process_excel(raw: bytes, filename: str) -> dict:
         config.excel_slots.release()
 
 
-def process_csv(raw: bytes, filename: str) -> dict:
+def process_csv(raw: bytes, filename: str, elevated: bool = False) -> dict:
     """CSV-ветка: слоты (BoundedSemaphore) + CPU-семафор + csv_parser + tiktoken.
 
     Возвращает {"status": int, "chunks": list, "hint": None}. status:
@@ -189,12 +197,18 @@ def process_csv(raw: bytes, filename: str) -> dict:
     """
     t_start = time.time()
     size_mb = len(raw) / (1024 * 1024)
-    excel_log.info("CSV REQ  file=%s  size=%.2fMB", filename, size_mb)
+    excel_log.info(
+        "CSV REQ  file=%s  size=%.2fMB  elevated=%s", filename, size_mb, elevated
+    )
 
-    if size_mb > config.CSV_MAX_FILE_MB:
+    lim = limits_mod.get_limits("csv", elevated)
+    max_file_mb = lim["max_file_mb"]
+    max_total_tokens = lim["max_total_tokens"]
+
+    if size_mb > max_file_mb:
         msg = (
-            f"file too large: {size_mb:.1f}MB > limit {config.CSV_MAX_FILE_MB}MB "
-            f"(env CSV_MAX_FILE_MB)"
+            f"file too large: {size_mb:.1f}MB > limit {max_file_mb}MB "
+            f"(env CSV_MAX_FILE_MB" + ("; elevated" if elevated else "") + ")"
         )
         excel_log.error("CSV LIMIT  file=%s  %s", filename, msg)
         return {"status": 413,
@@ -218,7 +232,7 @@ def process_csv(raw: bytes, filename: str) -> dict:
                 raw=raw,
                 filename=filename,
                 max_file_mb=config.CSV_MAX_FILE_MB,
-                max_rows=config.CSV_MAX_ROWS,
+                max_rows=lim["max_rows"],
                 max_chunk_tokens=config.CSV_MAX_CHUNK_TOKENS,
                 token_counter=_token_count,
             )
@@ -241,12 +255,12 @@ def process_csv(raw: bytes, filename: str) -> dict:
             tok = ch["metadata"].get("token_count", max(len(content) // 4, 1))
 
             # Обрезка по суммарному бюджету (аналог Excel)
-            if total_tokens + tok > config.EXCEL_MAX_TOTAL_TOKENS and out:
+            if total_tokens + tok > max_total_tokens and out:
                 truncated = True
                 last_meta = out[-1]["metadata"]
                 last_meta["truncated"] = True
                 last_meta["truncation_reason"] = "token_limit"
-                last_meta["truncation_limit"] = config.EXCEL_MAX_TOTAL_TOKENS
+                last_meta["truncation_limit"] = max_total_tokens
                 last_meta["chunks_total"] = total_chunks
                 last_meta["chunks_sent"] = len(out)
                 break
@@ -265,8 +279,8 @@ def process_csv(raw: bytes, filename: str) -> dict:
         if truncated:
             excel_log.warning(
                 "CSV TRUNCATED  file=%s  budget=%d  sent=%d/%d chunks  "
-                "tokens_used=%d  (env EXCEL_MAX_TOTAL_TOKENS)",
-                filename, config.EXCEL_MAX_TOTAL_TOKENS,
+                "tokens_used=%d  (env EXCEL_MAX_TOTAL_TOKENS%s)",
+                filename, max_total_tokens, "; elevated" if elevated else "",
                 len(out), total_chunks, total_tokens,
             )
 
@@ -294,18 +308,23 @@ def process_csv(raw: bytes, filename: str) -> dict:
 
 
 
-def run_document_pipeline(raw: bytes, ct: str, route: str, filename: str) -> dict:
+def run_document_pipeline(
+    raw: bytes, ct: str, route: str, filename: str, elevated: bool = False
+) -> dict:
     """Маршрутизация документов по веткам (исполняется в doc_pool).
 
     Тяжёлая PDF/image-ветка (pymupdf-рендер + vLLM + postprocess) и CPU-ветки
     (excel/csv) исполняются в потоках _doc_pool — event loop не блокируется.
 
+    elevated: повышенные лимиты (заголовок X-Docparse-Elevated: 1,
+    см. docparse/limits.py).
+
     Возвращает {"status": int, "chunks": list|None, "hint": str|None}.
     """
     t_start = time.time()
     log.info(
-        "REQ  file=%s  ctype=%s  bytes=%d  route=%s",
-        filename or "?", ct, len(raw), route,
+        "REQ  file=%s  ctype=%s  bytes=%d  route=%s  elevated=%s",
+        filename or "?", ct, len(raw), route, elevated,
     )
 
     # ===== EXCEL (независимая ветка, свои слоты + CPU-семафор) =====
@@ -313,22 +332,22 @@ def run_document_pipeline(raw: bytes, ct: str, route: str, filename: str) -> dic
         route == "unknown"
         and ("spreadsheetml" in ct or ct == "application/vnd.ms-excel")
     ):
-        return process_excel(raw, filename or "<in-memory>")
+        return process_excel(raw, filename or "<in-memory>", elevated)
 
     # ===== CSV (слоты + CPU-семафор + csv_parser) =====
     if route == "csv" or (
         route == "unknown" and ct in CSV_MIME
     ):
-        return process_csv(raw, filename or "<in-memory>")
+        return process_csv(raw, filename or "<in-memory>", elevated)
 
     # ===== TXT (прямой decode, без чанков) =====
     if route == "txt" or (route == "unknown" and ct in TXT_MIME):
-        return process_text(raw, filename or "<in-memory>")
+        return process_text(raw, filename or "<in-memory>", elevated)
 
     # ===== OFFICE (DOCX/PPTX → markdown; DOC/PPT → 415) =====
     if route == "office":
         from .office import process_office
-        return process_office(raw, filename or "<in-memory>")
+        return process_office(raw, filename or "<in-memory>", elevated)
 
     if route == "unknown":
         return {
@@ -345,10 +364,10 @@ def run_document_pipeline(raw: bytes, ct: str, route: str, filename: str) -> dic
     # ===== PDF / IMAGE: тяжёлые ветки (vLLM) =====
     if ct == "application/pdf" or route == "pdf":
         # PDF: стриминговый конвейер (рендер чанками + vLLM пересекаются)
-        return run_pdf_pipeline(raw, filename)
+        return run_pdf_pipeline(raw, filename, elevated)
     elif is_image(ct) or route == "image":
         # Изображение: одна страница
-        return run_image_pipeline(raw, filename)
+        return run_image_pipeline(raw, filename, elevated)
     else:
         return {
             "status": 415,
